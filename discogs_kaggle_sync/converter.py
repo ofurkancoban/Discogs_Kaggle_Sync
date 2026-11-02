@@ -191,6 +191,13 @@ def convert_dump(
         writer.writeheader()
         for cf in chunk_files:
             _write_chunk_rows(cf, writer, ordered_columns, record_tag)
+            # Delete each chunk as soon as its rows are written instead of waiting for
+            # every chunk to finish and rmtree-ing the whole directory at the end - the
+            # uncompressed chunks for releases.xml.gz run ~5x the size of the .gz itself
+            # (seen in production: 59GB of chunks for an 11GB .gz), so letting them all
+            # coexist with the output CSV as it grows nearly doubles peak disk usage for
+            # no reason once a chunk's data is safely in the CSV.
+            cf.unlink(missing_ok=True)
             step += 1
             if progress_cb:
                 progress_cb(step, total_steps)

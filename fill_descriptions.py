@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import shutil
 import sys
+from pathlib import Path
 
 from discogs_kaggle_sync import kaggle_publish, logging_setup, state, web_metadata
 
@@ -206,6 +208,17 @@ def main() -> int:
                 continue
             state.clear_descriptions_pending(month)
             logger.info("%s done. Usability: %s", month, rating.get("score"))
+
+            # run_monthly_sync.py's own cleanup never ran for this month - it bailed out
+            # to the pending queue before reaching that step - so a perfect score here
+            # means a stale work/<month> (the full downloaded/converted CSVs, tens of GB)
+            # is sitting unused. Confirmed in production: work/2026-10 sat there for 4
+            # weeks after --pending silently fixed the description, eventually
+            # contributing to a real disk-full outage the next month.
+            work_dir = Path("work") / month
+            if rating.get("score", 0) >= 0.999 and work_dir.exists():
+                shutil.rmtree(work_dir, ignore_errors=True)
+                logger.info("%s: removed stale %s now that it's verifiably complete.", month, work_dir)
         return 0
 
     if not args.kaggle_owner or not args.month:

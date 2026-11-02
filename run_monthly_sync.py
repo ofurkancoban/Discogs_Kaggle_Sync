@@ -25,12 +25,15 @@ logger = logging.getLogger("run_monthly_sync")
 
 CONTENT_TYPES = ("artists", "labels", "masters", "releases")
 
-# Multiplier applied to the compressed download size to estimate final disk usage:
-# converter.py deletes each .xml.gz right after producing its .csv, so peak usage is
-# roughly the sum of all final CSVs (XML decompresses to several times its gzipped size -
-# releases.xml.gz -> releases.csv was ~3.2x on a real run) plus the one gz currently
-# downloading, which this multiplier already covers with room to spare.
-_DISK_ESTIMATE_MULTIPLIER = 5
+# Multiplier applied to the compressed download size to estimate peak disk usage. The
+# original 5x estimate caused a real outage (2026-11): it modeled only gz + final CSVs,
+# missing that converter.py's intermediate chunk directory - uncompressed XML, deleted
+# chunk-by-chunk as each one's rows are written to the CSV, but all still present right
+# after chunking finishes and before any of that deletion starts - briefly coexists with
+# the .gz at roughly 5.2x the .gz size on its own for releases.xml.gz (59GB of chunks for
+# an 11GB .gz in production). 8x covers that peak (gz + chunks) with real margin to spare
+# for the other 3 files' smaller overhead on top.
+_DISK_ESTIMATE_MULTIPLIER = 8
 _DISK_MIN_REQUIRED_BYTES = 15 * 1024**3  # floor for small/partial (--only-types) runs
 
 _SIZE_RE = re.compile(r"([\d.]+)\s*([KMGT]?B)")
