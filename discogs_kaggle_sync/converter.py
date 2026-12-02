@@ -168,6 +168,9 @@ def convert_dump(
     chunk_dir = gz_path.parent / f"chunked_{content_type}"
     record_tag = content_type[:-1]
 
+    # Start from an empty chunk dir: a previous interrupted run leaves some chunks behind
+    # (already-written ones are deleted as it goes), and none of them should be trusted.
+    shutil.rmtree(chunk_dir, ignore_errors=True)
     chunk_count = chunk_gz_dump(gz_path, content_type, chunk_dir)
     if chunk_count == 0:
         logger.warning("No records found in %s", gz_path.name)
@@ -186,7 +189,13 @@ def convert_dump(
     ordered_columns = sorted(columns)
 
     output_csv.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_csv, "w", newline="", encoding="utf-8") as f:
+    # Write to a temp name and rename only once every chunk is in. The caller treats an
+    # existing output_csv as "already converted" and reuses it, so writing straight to
+    # the final name meant a run killed mid-conversion (seen in production: pm2 restarted
+    # by an unattended upgrade at 59% of artists) left a truncated CSV that the next run
+    # would silently publish as complete.
+    partial_csv = output_csv.with_name(output_csv.name + ".partial")
+    with open(partial_csv, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=ordered_columns)
         writer.writeheader()
         for cf in chunk_files:
@@ -202,5 +211,6 @@ def convert_dump(
             if progress_cb:
                 progress_cb(step, total_steps)
 
+    partial_csv.replace(output_csv)
     shutil.rmtree(chunk_dir, ignore_errors=True)
     logger.info("Converted %s -> %s (%d columns)", gz_path.name, output_csv.name, len(ordered_columns))
