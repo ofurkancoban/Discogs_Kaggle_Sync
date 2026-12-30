@@ -130,8 +130,9 @@ def auto_login(
         except Exception:
             continue
 
-    if not session.cookies or ("__Host-KAGGLEID" not in session.cookies and "ka_db" not in session.cookies):
-        detail = last_resp.text if last_resp else "No response"
+    # ka_db and ka_sessionid are set for every visitor; only __Host-KAGGLEID means signed in.
+    if "__Host-KAGGLEID" not in session.cookies:
+        detail = last_resp.text[:300] if last_resp is not None else "No response"
         raise KaggleWebSessionError(
             f"Kaggle automatic login failed (status {getattr(last_resp, 'status_code', 'unknown')}): {detail}"
         )
@@ -149,6 +150,10 @@ def auto_login(
     xsrf = session.cookies.get("XSRF-TOKEN") or xsrf_token
 
     session_data = {"cookie": cookie_str, "xsrfToken": xsrf}
+    if is_anonymous(session_data):
+        # Never replace the saved session with one that is not signed in: it stays valid for
+        # 30 days, so nothing would try to sign in again.
+        raise KaggleWebSessionError("Kaggle accepted the login but the session is still anonymous.")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(session_data, indent=2), encoding="utf-8")
     path.chmod(0o600)
@@ -156,9 +161,55 @@ def auto_login(
     return session_data
 
 
-def session_expiry(session: dict[str, str] | None = None) -> datetime | None:
-    """Returns when the session's client token stops being valid, if it can be read."""
-    session = session or load_session()
+def anonymous_session() -> dict[str, str]:
+    """A visitor's session: enough to read public datasets and their usability rating."""
+    http = requests.Session()
+    http.get("https://www.kaggle.com/", timeout=30).raise_for_status()
+    return {
+        "cookie": "; ".join(f"{k}={v}" for k, v in http.cookies.items()),
+        "xsrfToken": http.cookies.get("XSRF-TOKEN") or "",
+    }
+
+
+def refresh_session(path: Path = DEFAULT_SESSION_PATH) -> dict[str, str]:
+    """Renews the saved session by opening a page with it, like a browser that stays open.
+
+    A page load with a signed-in session hands out a new CLIENT-TOKEN, which keeps the session
+    usable without a new sign-in. The saved file is only replaced by a session that is still
+    signed in.
+    """
+    session = load_session(path)
+    if is_anonymous(session):
+        raise KaggleWebSessionError("The saved Kaggle session is not signed in")
+    response = requests.get(
+        "https://www.kaggle.com/",
+        headers={"cookie": session["cookie"], "accept": "text/html"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    jar = dict(
+        part.strip().split("=", 1)
+        for part in session["cookie"].split(";")
+        if "=" in part
+    )
+    for answer in (*response.history, response):
+        jar.update({c.name: c.value for c in answer.cookies if c.value})
+    renewed = {
+        "cookie": "; ".join(f"{k}={v}" for k, v in jar.items()),
+        "xsrfToken": jar.get("XSRF-TOKEN") or session["xsrfToken"],
+    }
+    user = {} if is_anonymous(renewed) else KaggleWebClient(renewed)._post("users.UsersService/GetCurrentUser", {})
+    if not (user.get("displayName") or user.get("userName")):
+        raise KaggleWebSessionError("Kaggle has ended the saved session")
+    partial = path.with_name(path.name + ".partial")
+    partial.touch(mode=0o600)
+    partial.write_text(json.dumps(renewed, indent=2), encoding="utf-8")
+    partial.replace(path)
+    return renewed
+
+
+def _token_claims(session: dict[str, str]) -> dict:
+    """Returns the claims of the session's client token, empty if it cannot be read."""
     jar = dict(
         part.strip().split("=", 1)
         for part in session["cookie"].split(";")
@@ -166,49 +217,64 @@ def session_expiry(session: dict[str, str] | None = None) -> datetime | None:
     )
     token = jar.get("CLIENT-TOKEN")
     if not token or token.count(".") < 2:
-        return None
+        return {}
     payload = token.split(".")[1]
     payload += "=" * (-len(payload) % 4)
     try:
-        claims = json.loads(base64.urlsafe_b64decode(payload))
+        return json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:
+        return {}
+
+
+def is_anonymous(session: dict[str, str]) -> bool:
+    """Whether the session belongs to a visitor who is not signed in."""
+    return bool(_token_claims(session).get("anon"))
+
+
+def session_expiry(session: dict[str, str] | None = None) -> datetime | None:
+    """Returns when the session's client token stops being valid, if it can be read."""
+    try:
+        claims = _token_claims(session or load_session())
         return datetime.fromisoformat(claims["exp"].replace("Z", "+00:00"))
+    except KaggleWebSessionError:
+        raise
     except Exception:
         return None
 
 
+RENEW_HINT = (
+    "Check KAGGLE_USER and KAGGLE_PASSWORD in .env, or sign in to kaggle.com in a browser, copy a request to kaggle.com/api/i/ as cURL and pipe it "
+    "into: fill_descriptions.py --set-session"
+)
+
+
 def check_session(session: dict[str, str] | None = None, auto_refresh: bool = True) -> tuple[bool, str]:
-    """Confirms the exported session still authenticates, before relying on it."""
+    """Confirms the saved session still authenticates; if not, renews it or signs in again."""
+    def current(candidate: dict[str, str]) -> dict:
+        found = KaggleWebClient(candidate)._post("users.UsersService/GetCurrentUser", {})
+        if not (found.get("displayName") or found.get("userName")):
+            # An anonymous session is answered normally, just without a user.
+            raise KaggleWebSessionError("Kaggle does not recognise the session as signed in")
+        return found
+
     try:
         session = session or load_session()
+        user = current(session)
     except KaggleWebSessionError as e:
-        if auto_refresh:
-            try:
-                session = auto_login()
-            except Exception as login_err:
-                return False, f"{e} (Auto-login failed: {login_err})"
-        else:
+        if not auto_refresh:
             return False, str(e)
-
-    client = KaggleWebClient(session)
-    try:
-        user = client._post("users.UsersService/GetCurrentUser", {})
-    except KaggleWebSessionError as e:
-        if auto_refresh:
+        try:
             try:
+                session = refresh_session()
+            except (KaggleWebSessionError, requests.RequestException):
                 session = auto_login()
-                client = KaggleWebClient(session)
-                user = client._post("users.UsersService/GetCurrentUser", {})
-            except Exception as login_err:
-                return False, f"Session expired ({e}); auto-login failed: {login_err}"
-        else:
-            return False, str(e)
+            user = current(session)
+        except (KaggleWebSessionError, requests.RequestException) as again:
+            return False, f"Kaggle session needed ({again}). {RENEW_HINT}"
     except requests.RequestException as e:
         return False, f"Could not confirm the Kaggle session: {e}"
 
     name = user.get("displayName") or user.get("userName")
-    if not name:
-        return False, "Kaggle answered but did not recognise the session as signed in."
-
     expiry = session_expiry(session)
     if expiry:
         days = (expiry - datetime.now(timezone.utc)).days
@@ -229,9 +295,9 @@ def save_session_from_curl(curl_text: str, path: Path = DEFAULT_SESSION_PATH) ->
 
     # Both `-b '<cookies>'` and `-H 'cookie: <cookies>'` appear depending on the browser.
     for pattern, setter in (
-        (r"-b\s+'([^']*)'", "cookie"),
-        (r"-H\s+'cookie:\s*([^']*)'", "cookie"),
-        (r"-H\s+'x-xsrf-token:\s*([^']*)'", "xsrf"),
+        (r"-b\s+\$?'([^']*)'", "cookie"),
+        (r"-H\s+\$?'cookie:\s*([^']*)'", "cookie"),
+        (r"-H\s+\$?'x-xsrf-token:\s*([^']*)'", "xsrf"),
     ):
         match = re.search(pattern, curl_text, re.IGNORECASE)
         if match:

@@ -119,9 +119,15 @@ def collection_methods() -> str:
 EXPECTED_UPDATE_FREQUENCY = "monthly"
 
 
+# Published by hand under another address than its month suggests.
+SLUG_EXCEPTIONS = {"2025-05": "discogs-data-dumps-notebookmay-2025"}
+
+
 def dataset_slug_for(month: str) -> str:
     """"YYYY-MM" -> "discogs-data-dumps-<month-name>-<year>", matching the naming pattern
     of the prior manually-published datasets."""
+    if month in SLUG_EXCEPTIONS:
+        return SLUG_EXCEPTIONS[month]
     year, month_num = month.split("-")
     return f"discogs-data-dumps-{month_name[int(month_num)].lower()}-{year}"
 

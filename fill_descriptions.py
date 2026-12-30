@@ -17,6 +17,8 @@ import shutil
 import sys
 from pathlib import Path
 
+import requests
+
 from discogs_kaggle_sync import kaggle_publish, logging_setup, state, web_metadata
 
 logging_setup.configure_logging("fill_descriptions")
@@ -146,17 +148,8 @@ def main() -> int:
         if not months:
             logger.info("No months are marked published yet.")
             return 0
-        try:
-            ok, detail = web_metadata.check_session()
-        except web_metadata.KaggleWebSessionError as e:
-            logger.error("%s", e)
-            return 2
-        if not ok:
-            logger.error("%s", detail)
-            return 2
-        logger.info("%s", detail)
-
-        client = web_metadata.KaggleWebClient()
+        # Everything read here is public, so no signed-in session is needed.
+        client = web_metadata.KaggleWebClient(web_metadata.anonymous_session())
         problems = []
         for month in months:
             dataset_slug = kaggle_publish.dataset_slug_for(month)
@@ -183,21 +176,20 @@ def main() -> int:
         if not args.kaggle_owner:
             parser.error("--kaggle-owner is required with --pending")
         months = state.load_pending_descriptions()
+        # Daily, also with nothing to do: a session that is used stays signed in.
+        try:
+            web_metadata.refresh_session()
+            logger.info("Kaggle web session renewed.")
+        except (web_metadata.KaggleWebSessionError, requests.RequestException) as e:
+            logger.info("Kaggle web session not renewed: %s", e)
         if not months:
             logger.info("No months are waiting for descriptions.")
             return 0
-        try:
-            ok, detail = web_metadata.check_session()
-        except web_metadata.KaggleWebSessionError as e:
-            # Expected whenever the exported session has lapsed. Leave the queue alone and
-            # exit cleanly so an unattended run does not look like a failure.
-            logger.warning("%s", e)
-            logger.warning("%d month(s) still waiting: %s", len(months), ", ".join(months))
-            return 0
+        ok, detail = web_metadata.check_session()
         if not ok:
-            logger.warning("%s", detail)
-            logger.warning("%d month(s) still waiting: %s", len(months), ", ".join(months))
-            return 0
+            # The queue stays as it is. Exit 1, so that the monitoring tells somebody.
+            logger.error("%d month(s) waiting for descriptions: %s. %s", len(months), ", ".join(months), detail)
+            return 1
 
         logger.info("%s", detail)
         for month in months:

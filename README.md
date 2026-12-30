@@ -175,25 +175,20 @@ Actions" checklist on a dataset's page can stay stuck even when the documented A
 undocumented and can change without notice, unlike everything else in this project.
 
 This only works with a **browser session** (a cookie + XSRF token), not the API token in
-`kaggle.json`. Three ways to get/refresh one:
+`kaggle.json`:
 
-1. **Automatic (recommended)** - set `KAGGLE_USER` (or `KAGGLE_EMAIL`) and
-   `KAGGLE_PASSWORD` in `.env`. `run_monthly_sync.py` calls this automatically whenever the
-   saved session has lapsed; no manual step needed in normal operation.
+1. **Kept alive** - the daily `--pending` job opens a page with the saved session, which renews it.
+2. **Signed in again** - when the session has ended and is needed, `KAGGLE_USER` and
+   `KAGGLE_PASSWORD` from `.env` are used. Update them after changing the password on Kaggle.
+3. **By hand, if Kaggle refuses that sign-in** - open a logged-in kaggle.com tab, DevTools →
+   Network, find any request to `kaggle.com/api/i/...`, right-click → Copy → Copy as cURL, then:
    ```bash
-   python fill_descriptions.py --auto-login
+   pbpaste | python fill_descriptions.py --set-session
    ```
-2. **Check whether the current session still works**, and how long it has left:
-   ```bash
-   python fill_descriptions.py --kaggle-owner YOUR_KAGGLE_USERNAME --check-session
-   ```
-3. **Manual, if automatic login ever stops working** - open a logged-in kaggle.com tab,
-   DevTools → Network, find any request to `kaggle.com/api/i/...`, right-click → Copy →
-   Copy as cURL, then:
-   ```bash
-   python fill_descriptions.py --set-session
-   # paste the cURL command, then Ctrl-D
-   ```
+
+Check the session at any time with `python fill_descriptions.py --check-session`.
+
+The weekly `--audit` reads public data only and needs no session.
 
 If a run's session has lapsed when it tries to fill descriptions, that month is queued in
 `state/pending_descriptions.json` instead of failing the whole sync. Catch up on the queue
@@ -203,5 +198,5 @@ once a session is available again:
 python fill_descriptions.py --kaggle-owner YOUR_KAGGLE_USERNAME --pending
 ```
 
-This is safe to run from cron alongside the main sync - a lapsed session just logs a
-warning and leaves the queue for the next attempt.
+This is safe to run from cron alongside the main sync. When months are waiting and the session
+has ended, it leaves the queue for the next attempt and exits with 1, so that monitoring notices.
